@@ -2012,9 +2012,135 @@ private final class NiuDashCanvas {
         }
     }
 
+    /// 光域橙：纯黑底 + 橙色粗圆弧速度表 + 大数字。线条粗、细节少，适配 9KiB JPEG。
+    private func drawGuangyu(W: CGFloat, H: CGFloat) {
+        let orange = niuDashColor("#ff6900")
+        ctx.setFillColor(niuDashColor("#05070a").cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        let center = CGPoint(x: W / 2, y: H * 0.60)
+        let radius = min(W, H) * 0.42
+        let a0 = -120 * CGFloat.pi / 180
+        let a1 = 120 * CGFloat.pi / 180
+        func arcPath(_ from: CGFloat, _ to: CGFloat) -> CGPath {
+            let path = CGMutablePath()
+            let steps = 64
+            for i in 0...steps {
+                let a = from + (to - from) * CGFloat(i) / CGFloat(steps)
+                let pt = CGPoint(x: center.x + sin(a) * radius, y: center.y - cos(a) * radius)
+                if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+            return path
+        }
+        // 轨道 + 进度（量程 0–80 km/h，电动车常用区间拉满）
+        ctx.setStrokeColor(UIColor(white: 0.20, alpha: 1).cgColor)
+        ctx.setLineWidth(max(6, radius * 0.075))
+        ctx.setLineCap(.round)
+        ctx.addPath(arcPath(a0, a1))
+        ctx.strokePath()
+        let speed = snapshot.speedKmh.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        if let speed, speed > 0 {
+            let frac = CGFloat(max(0, min(1, speed / 80)))
+            ctx.setStrokeColor(orange.cgColor)
+            ctx.addPath(arcPath(a0, a0 + (a1 - a0) * frac))
+            ctx.strokePath()
+        }
+        // 粗刻度 0/25/50/75
+        for value in [0.0, 25, 50, 75] {
+            let a = a0 + (a1 - a0) * CGFloat(value / 80)
+            let dir = CGPoint(x: sin(a), y: -cos(a))
+            ctx.setStrokeColor(UIColor(white: 0.75, alpha: 1).cgColor)
+            ctx.setLineWidth(3)
+            ctx.setLineCap(.butt)
+            ctx.move(to: CGPoint(x: center.x + dir.x * (radius - 16), y: center.y + dir.y * (radius - 16)))
+            ctx.addLine(to: CGPoint(x: center.x + dir.x * (radius - 4), y: center.y + dir.y * (radius - 4)))
+            ctx.strokePath()
+            drawText(String(Int(value)), x: center.x + dir.x * (radius - 30),
+                     baseline: center.y + dir.y * (radius - 30) + 6,
+                     size: 13, weight: .bold, color: UIColor(white: 0.75, alpha: 1), anchor: .middle)
+        }
+        // 大号车速
+        drawText(speedText, x: center.x, baseline: center.y + radius * 0.18,
+                 size: radius * 0.78 * (theme?.clampedSpeedScale ?? 1),
+                 weight: .black, color: .white, anchor: .middle, italic: true,
+                 maxWidth: radius * 1.5, maxHeight: radius * 0.85)
+        drawText("km/h", x: center.x, baseline: center.y + radius * 0.42,
+                 size: 17, weight: .semibold, color: orange, anchor: .middle, kern: 1)
+        // 顶栏：时间 / 电量
+        if theme?.showClock != false {
+            let parts = clockText.split(separator: " ", maxSplits: 1).map(String.init)
+            drawText(parts.count > 1 ? parts[1] : clockText, x: 14, baseline: 26,
+                     size: 17, weight: .bold, color: .white)
+        }
+        if theme?.showBattery != false {
+            drawText("\(socText)%", x: W - 14, baseline: 26, size: 19, weight: .heavy,
+                     color: orange, anchor: .end)
+            let barW: CGFloat = 74
+            ctx.setFillColor(UIColor(white: 0.22, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: W - 14 - barW, y: 32, width: barW, height: 5))
+            if let soc = values.soc {
+                ctx.setFillColor(orange.cgColor)
+                ctx.fill(CGRect(x: W - 14 - barW, y: 32,
+                                width: barW * CGFloat(max(0, min(100, soc))) / 100, height: 5))
+            }
+        }
+        // 底栏：里程 / 续航
+        if theme?.showTrip != false {
+            drawText("\(CWL("本次里程")) \(NiuDashFormatting.tripKm(snapshot.distanceMeters)) km",
+                     x: 14, baseline: H - 12, size: 15, weight: .semibold, color: .white)
+        }
+        drawText("\(CWL("预计续航")) \(rangeText) km", x: W - 14, baseline: H - 12,
+                 size: 15, weight: .semibold, color: .white, anchor: .end)
+    }
+
+    /// 弹射测速界面：待命/计时/停表，GPS 车速驱动。
+    private func drawLaunch(W: CGFloat, H: CGFloat) {
+        let orange = niuDashColor("#ff6900")
+        ctx.setFillColor(niuDashColor("#05070a").cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        let snap = NiuLaunchTimer.shared.update(speedKmh: snapshot.speedKmh)
+        drawText(CWL("弹射测速"), x: W / 2, baseline: 30, size: 20, weight: .heavy,
+                 color: orange, anchor: .middle, kern: 2)
+        let stateText: String
+        switch snap.state {
+        case .ready: stateText = CWL("待命 · 车速>1 自动起表")
+        case .running: stateText = CWL("计时中")
+        case .stopped: stateText = CWL("已停表")
+        }
+        drawText(stateText, x: W / 2, baseline: 52, size: 14, weight: .semibold,
+                 color: UIColor(white: 0.8, alpha: 1), anchor: .middle)
+        // 大秒表
+        drawText(String(format: "%.2f", snap.elapsed), x: W / 2, baseline: H * 0.52,
+                 size: min(W, H) * 0.34, weight: .black, color: .white, anchor: .middle,
+                 maxWidth: W * 0.8)
+        drawText("\(speedText) km/h", x: W / 2, baseline: H * 0.52 + 30,
+                 size: 20, weight: .bold, color: orange, anchor: .middle)
+        // 分段成绩 0-25 / 0-50 / 0-75 / 0-100
+        let colW = W / 4
+        for (index, target) in NiuLaunchTimer.targets.enumerated() {
+            let cx = colW * (CGFloat(index) + 0.5)
+            drawText("0-\(Int(target))", x: cx, baseline: H - 42, size: 13,
+                     weight: .semibold, color: UIColor(white: 0.65, alpha: 1), anchor: .middle)
+            let value = snap.splits[target].map { String(format: "%.2f", $0) } ?? "--"
+            drawText(value, x: cx, baseline: H - 20, size: 17, weight: .heavy,
+                     color: snap.splits[target] == nil ? UIColor(white: 0.45, alpha: 1) : orange,
+                     anchor: .middle)
+        }
+        drawText(CWL("GPS测速仅供娱乐 · 精度约0.3秒"), x: W / 2, baseline: H - 4,
+                 size: 10, weight: .medium, color: UIColor(white: 0.5, alpha: 1), anchor: .middle)
+    }
+
     func draw() {
         let W = layout.virtualWidth
         let H = layout.virtualHeight
+        // 弹射测速模式优先；光域橙主题走专用绘制。两者都不改蓝牙协议层。
+        if NiuLaunchModeStore.isActive {
+            drawLaunch(W: W, H: H)
+            return
+        }
+        if theme?.background == NiuDashTheme.guangyuBackground {
+            drawGuangyu(W: W, H: H)
+            return
+        }
         let wide = layout.isWide
         let small = layout.isSmall
         let square = layout.isSquare
@@ -9004,6 +9130,22 @@ final class NiuIndependentProjectionViewController: UIViewController, PHPickerVi
             self.present(nav, animated: true)
         }, for: .touchUpInside)
         dashboardStack.addArrangedSubview(themeButton)
+
+        // 弹射测速入口（天赐版）：驻车开启，GPS 车速>1 自动起表
+        let launchButton = UIButton(type: .system)
+        var launchConfig = UIButton.Configuration.tinted()
+        launchConfig.title = CWL(NiuLaunchModeStore.isActive ? "退出弹射测速" : "弹射测速模式")
+        launchConfig.image = UIImage(systemName: "timer")
+        launchButton.configuration = launchConfig
+        launchButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            NiuLaunchModeStore.isActive.toggle()
+            var config = launchButton.configuration
+            config?.title = CWL(NiuLaunchModeStore.isActive ? "退出弹射测速" : "弹射测速模式")
+            launchButton.configuration = config
+            self.coordinator.producer.refreshDashboardNow()
+        }, for: .touchUpInside)
+        dashboardStack.addArrangedSubview(launchButton)
 
         // 显示模式
         let modeHeader = UIStackView(arrangedSubviews: [makeDashboardTitleLabel(CWL("显示模式")), makeSpacer(), dashModeStatusLabel])

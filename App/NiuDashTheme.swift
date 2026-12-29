@@ -6,7 +6,7 @@ import UIKit
 struct NiuDashTheme: Codable, Equatable, Identifiable {
     var id: String
     var name: String
-    /// 背景：0 雪山 / 1 日落余晖 / 2 纯黑 / 3–5 自定义照片槽位 / 6 水豚噜噜预置图
+    /// 背景：0 雪山 / 1 日落余晖 / 2 纯黑 / 3–5 自定义照片槽位 / 6 水豚噜噜预置图 / 7 光域橙（专用绘制）
     var background: Int
     var accentHexDay: String
     var accentHexNight: String
@@ -22,6 +22,8 @@ struct NiuDashTheme: Codable, Equatable, Identifiable {
     var overlayNightPercent: Int
 
     static let luluBackground = 6
+    /// 光域橙：深色底+橙色大圆弧速度表，画布专用绘制（风格致敬，不使用任何商标素材）。
+    static let guangyuBackground = 7
 
     func accentHex(night: Bool) -> String { night ? accentHexNight : accentHexDay }
     func overlayPercent(night: Bool) -> Int {
@@ -49,6 +51,11 @@ struct NiuDashTheme: Codable, Equatable, Identifiable {
                      speedScale: 1.0, speedPosition: 1,
                      showBattery: true, showTrip: true, showClock: true, showWeather: true,
                      overlayDayPercent: 20, overlayNightPercent: 20),
+        NiuDashTheme(id: "preset-guangyu", name: "光域橙", background: guangyuBackground,
+                     accentHexDay: "#ff6900", accentHexNight: "#ff6900",
+                     speedScale: 1.15, speedPosition: 1,
+                     showBattery: true, showTrip: true, showClock: true, showWeather: false,
+                     overlayDayPercent: 0, overlayNightPercent: 0),
         NiuDashTheme(id: "preset-black", name: "纯黑极简", background: 2,
                      accentHexDay: "#65e6ff", accentHexNight: "#58c8e3",
                      speedScale: 1.15, speedPosition: 1,
@@ -74,8 +81,12 @@ enum NiuDashThemeStore {
 
     static func loadThemes() -> [NiuDashTheme] {
         guard let data = UserDefaults.standard.data(forKey: themesKey),
-              let themes = try? JSONDecoder().decode([NiuDashTheme].self, from: data),
+              var themes = try? JSONDecoder().decode([NiuDashTheme].self, from: data),
               !themes.isEmpty else { return NiuDashTheme.presets }
+        // 新版本新增的预置主题补进已保存列表（按 id 去重）。
+        for preset in NiuDashTheme.presets where !themes.contains(where: { $0.id == preset.id }) {
+            themes.append(preset)
+        }
         return themes
     }
 
@@ -118,7 +129,7 @@ final class NiuDashThemeEditorViewController: UIViewController {
     private let previewView = UIImageView()
     private let themeControl = UISegmentedControl()
     private let nameField = UITextField()
-    private let backgroundControl = UISegmentedControl(items: ["噜噜", "雪山", "日落", "纯黑", "照片1", "照片2", "照片3"])
+    private let backgroundControl = UISegmentedControl(items: ["噜噜", "光域橙", "雪山", "日落", "纯黑", "照片1", "照片2", "照片3"])
     private let accentControl = UISegmentedControl(items: ["橙", "青", "蓝", "绿", "粉", "黄"])
     private let accentHexes = ["#fb923c", "#54d0ef", "#3b82f6", "#34d399", "#f472b6", "#facc15"]
     private let speedSlider = UISlider()
@@ -210,7 +221,7 @@ final class NiuDashThemeEditorViewController: UIViewController {
         stack.addArrangedSubview(label("背景"))
         backgroundControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            let map = [NiuDashTheme.luluBackground, 0, 1, 2, 3, 4, 5]
+            let map = [NiuDashTheme.luluBackground, NiuDashTheme.guangyuBackground, 0, 1, 2, 3, 4, 5]
             self.theme.background = map[max(0, self.backgroundControl.selectedSegmentIndex)]
             self.updatePreview()
         }, for: .valueChanged)
@@ -290,6 +301,74 @@ final class NiuDashThemeEditorViewController: UIViewController {
             self?.dismiss(animated: true)
         }, for: .touchUpInside)
         stack.addArrangedSubview(disable)
+
+        // 弹射测速入口（驻车开启，骑行中不要操作手机）
+        stack.addArrangedSubview(label("弹射测速（GPS 车速>1 自动起表，精度约0.3秒，仅供娱乐）"))
+        let launchRow = UIStackView(arrangedSubviews: [
+            button(NiuLaunchModeStore.isActive ? "退出弹射模式" : "进入弹射模式", #selector(toggleLaunch)),
+            button("停表", #selector(stopLaunch)),
+            button("重置成绩", #selector(resetLaunch))
+        ])
+        launchRow.axis = .horizontal
+        launchRow.spacing = 10
+        launchRow.distribution = .fillEqually
+        stack.addArrangedSubview(launchRow)
+
+        // 主题包分享：JSON 导入/导出（剪贴板）
+        stack.addArrangedSubview(label("主题包分享"))
+        let shareRow = UIStackView(arrangedSubviews: [
+            button("导出当前主题JSON", #selector(exportTheme)),
+            button("从剪贴板导入", #selector(importTheme))
+        ])
+        shareRow.axis = .horizontal
+        shareRow.spacing = 10
+        shareRow.distribution = .fillEqually
+        stack.addArrangedSubview(shareRow)
+    }
+
+    @objc private func toggleLaunch() {
+        NiuLaunchModeStore.isActive.toggle()
+        onApply?()
+        dismiss(animated: true)
+    }
+
+    @objc private func stopLaunch() {
+        NiuLaunchTimer.shared.stop()
+        onApply?()
+    }
+
+    @objc private func resetLaunch() {
+        NiuLaunchTimer.shared.reset()
+        onApply?()
+    }
+
+    @objc private func exportTheme() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(theme),
+              let text = String(data: data, encoding: .utf8) else { return }
+        UIPasteboard.general.string = text
+        presentAlert("已复制主题 JSON", "把剪贴板内容发给朋友，对方在主题编辑器里点「从剪贴板导入」即可。")
+    }
+
+    @objc private func importTheme() {
+        guard let text = UIPasteboard.general.string,
+              let data = text.data(using: .utf8),
+              var imported = try? JSONDecoder().decode(NiuDashTheme.self, from: data) else {
+            presentAlert("导入失败", "剪贴板里没有可识别的主题 JSON。")
+            return
+        }
+        imported.id = UUID().uuidString
+        themes.append(imported)
+        editingIndex = themes.count - 1
+        reloadControls()
+        presentAlert("导入成功", "已加入主题列表，点「保存并应用到仪表」生效。")
+    }
+
+    private func presentAlert(_ title: String, _ message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
     }
 
     private func label(_ text: String) -> UILabel {
@@ -359,7 +438,7 @@ final class NiuDashThemeEditorViewController: UIViewController {
     private func reloadControls() {
         refreshThemeControl()
         nameField.text = theme.name
-        let map = [NiuDashTheme.luluBackground, 0, 1, 2, 3, 4, 5]
+        let map = [NiuDashTheme.luluBackground, NiuDashTheme.guangyuBackground, 0, 1, 2, 3, 4, 5]
         backgroundControl.selectedSegmentIndex = map.firstIndex(of: theme.background) ?? 0
         let hex = theme.accentHex(night: previewNight)
         accentControl.selectedSegmentIndex = accentHexes.firstIndex(of: hex) ?? 0
@@ -412,6 +491,34 @@ final class NiuDashThemeEditorViewController: UIViewController {
                 let w = (s as NSString).size(withAttributes: attrs).width
                 (s as NSString).draw(at: CGPoint(x: center ? x - w / 2 : x, y: y), withAttributes: attrs)
             }
+            if theme.background == NiuDashTheme.guangyuBackground {
+                // 光域橙预览：粗圆弧 + 刻度 + 大数字
+                let center = CGPoint(x: size.width / 2, y: size.height * 0.60)
+                let radius = size.height * 0.40
+                func arc(_ from: CGFloat, _ to: CGFloat, _ color: UIColor, _ width: CGFloat) {
+                    let path = UIBezierPath()
+                    let steps = 48
+                    for i in 0...steps {
+                        let a = from + (to - from) * CGFloat(i) / CGFloat(steps)
+                        let pt = CGPoint(x: center.x + sin(a) * radius, y: center.y - cos(a) * radius)
+                        if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+                    }
+                    color.setStroke()
+                    path.lineWidth = width
+                    path.lineCapStyle = .round
+                    path.stroke()
+                }
+                let a0 = -120 * CGFloat.pi / 180, a1 = 120 * CGFloat.pi / 180
+                arc(a0, a1, UIColor(white: 0.22, alpha: 1), 16)
+                arc(a0, a0 + (a1 - a0) * 0.0, accent, 16)
+                text("0", center.x, center.y - 110, 170 * theme.clampedSpeedScale, .black, .white, center: true)
+                text("km/h", center.x, center.y + 55, 34, .semibold, accent, center: true)
+                if theme.showClock { text("21:36", 28, 22, 32, .bold, .white) }
+                if theme.showBattery { text("86%", size.width - 130, 22, 36, .heavy, accent) }
+                if theme.showTrip { text("本次里程 36.8 km", 28, size.height - 52, 28, .semibold, .white) }
+                text("续航 72 km", size.width - 210, size.height - 52, 28, .semibold, .white)
+                return
+            }
             let speedX = size.width * 0.27 + theme.speedOffsetX * 2
             text("0", speedX, size.height * 0.22, 190 * theme.clampedSpeedScale, .black, ink, center: true)
             text("km/h", speedX, size.height * 0.62, 34, .semibold, accent, center: true)
@@ -427,5 +534,85 @@ final class NiuDashThemeEditorViewController: UIViewController {
                 text("本次里程 36.8 km", 28, size.height - 52, 28, .semibold, ink)
             }
         }
+    }
+}
+
+// MARK: - 弹射测速（GPS 车速驱动，走现有蓝牙投屏渲染，不改协议层）
+
+/// 弹射测速开关。开启后骑行仪表渲染切换为弹射界面，关闭恢复正常仪表。
+enum NiuLaunchModeStore {
+    private static let activeKey = "niu.dash.launch.active.v1"
+    static var isActive: Bool {
+        get { UserDefaults.standard.bool(forKey: activeKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: activeKey)
+            if newValue { NiuLaunchTimer.shared.reset() }
+            NotificationCenter.default.post(name: NiuDashThemeStore.changedNotification, object: nil)
+        }
+    }
+}
+
+/// 弹射计时状态机：驻车待命 → GPS 车速 >1 km/h 自动起表 → 分段锁定 → 手动停表/重置。
+/// 蓝牙投屏约 3 fps，计时精度约 0.3 秒，仅供娱乐。
+final class NiuLaunchTimer {
+    static let shared = NiuLaunchTimer()
+    enum State { case ready, running, stopped }
+    static let targets: [Double] = [25, 50, 75, 100]
+
+    private let lock = NSLock()
+    private var state: State = .ready
+    private var startDate: Date?
+    private var frozenElapsed: TimeInterval = 0
+    private var splits: [Double: TimeInterval] = [:]
+    private var topSpeed: Double = 0
+
+    private init() {}
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        state = .ready
+        startDate = nil
+        frozenElapsed = 0
+        splits = [:]
+        topSpeed = 0
+    }
+
+    func stop(now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .running, let startDate else { return }
+        frozenElapsed = max(0, now.timeIntervalSince(startDate))
+        state = .stopped
+    }
+
+    /// 每帧渲染时喂入 GPS 车速；返回当前界面快照。
+    func update(speedKmh: Double?, now: Date = Date())
+        -> (state: State, elapsed: TimeInterval, splits: [Double: TimeInterval], topSpeed: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if let speed = speedKmh, speed.isFinite, speed >= 0 {
+            switch state {
+            case .ready where speed > 1:
+                state = .running
+                startDate = now
+                splits = [:]
+                topSpeed = speed
+            case .running:
+                topSpeed = max(topSpeed, speed)
+                if let startDate {
+                    let elapsed = max(0, now.timeIntervalSince(startDate))
+                    for target in Self.targets where speed >= target && splits[target] == nil {
+                        splits[target] = elapsed
+                    }
+                }
+            default:
+                break
+            }
+        }
+        let elapsed: TimeInterval
+        switch state {
+        case .ready: elapsed = 0
+        case .running: elapsed = startDate.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        case .stopped: elapsed = frozenElapsed
+        }
+        return (state, elapsed, splits, topSpeed)
     }
 }
