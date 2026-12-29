@@ -1318,11 +1318,18 @@ final class NiuDashRenderer {
                      now: Date = Date()) -> UIImage? {
         guard width > 0, height > 0, let layout = NiuDashLayout.make(width: width, height: height) else { return nil }
         let night = NiuDashAppearance.isNight(mode: options.mode, systemDark: systemDark)
+        // 自定义主题（天赐版）：启用时背景/遮罩/强调色/组件由主题决定，未启用走原逻辑。
+        let theme = NiuDashThemeStore.activeTheme()
+        let themeBackground = theme?.background
         // Photos use the snow theme's foreground. Bypass the permanent scene cache on slot reuse.
-        let custom = NiuDashAppearance.customScenes.contains(options.scene)
-        let scene = custom ? 0 : NiuDashAppearance.clampedScene(options.scene)
+        let custom = themeBackground.map { NiuDashAppearance.customScenes.contains($0) }
+            ?? NiuDashAppearance.customScenes.contains(options.scene)
+        let scene = custom ? 0 : NiuDashAppearance.clampedScene(themeBackground ?? options.scene)
         let size = CGSize(width: width, height: height)
-        let photo = custom ? NiuDashPhotos.shared.photo(options.scene) : nil
+        let photoSlot = themeBackground ?? options.scene
+        let photo = themeBackground == NiuDashTheme.luluBackground
+            ? NiuDashThemeStore.luluBackgroundImage()
+            : (custom ? NiuDashPhotos.shared.photo(photoSlot) : nil)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -1335,10 +1342,11 @@ final class NiuDashRenderer {
                 let scale = max(size.width / photo.size.width, size.height / photo.size.height)
                 let w = photo.size.width * scale, h = photo.size.height * scale
                 photo.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
-                let overlayPercent = NiuDashPhotoOverlay.percent(
-                    day: options.photoOverlayDayPercent,
-                    night: options.photoOverlayNightPercent,
-                    isNight: night)
+                let overlayPercent = theme?.overlayPercent(night: night)
+                    ?? NiuDashPhotoOverlay.percent(
+                        day: options.photoOverlayDayPercent,
+                        night: options.photoOverlayNightPercent,
+                        isNight: night)
                 ctx.setFillColor(UIColor(white: night ? 0 : 1,
                                          alpha: NiuDashPhotoOverlay.alpha(for: overlayPercent)).cgColor)
                 ctx.fill(bounds)
@@ -1349,7 +1357,7 @@ final class NiuDashRenderer {
             ctx.scaleBy(x: layout.scale, y: layout.scale)
             let canvas = NiuDashCanvas(context: ctx, layout: layout, snapshot: snapshot, values: values,
                                        options: options, weather: weather, night: night, scene: scene,
-                                       clockText: NiuDashClockCache.shared.text(at: now))
+                                       clockText: NiuDashClockCache.shared.text(at: now), theme: theme)
             canvas.draw()
             ctx.restoreGState()
         }
@@ -1368,6 +1376,7 @@ private final class NiuDashCanvas {
     let night: Bool
     let scene: Int
     let clockText: String
+    let theme: NiuDashTheme?
 
     let accent: UIColor
     let startColor: UIColor
@@ -1390,7 +1399,7 @@ private final class NiuDashCanvas {
 
     init(context: CGContext, layout: NiuDashLayout, snapshot: NiuRideSnapshot, values: NiuDashValues,
          options: NiuDashOptions, weather: NiuWeatherDisplay?, night: Bool, scene: Int,
-         clockText: String) {
+         clockText: String, theme: NiuDashTheme? = nil) {
         self.ctx = context
         self.layout = layout
         self.snapshot = snapshot
@@ -1400,12 +1409,15 @@ private final class NiuDashCanvas {
         self.night = night
         self.scene = scene
         self.clockText = clockText
+        self.theme = theme
         let palette = NiuDashAppearance.palette(night: night, scene: scene).map { niuDashColor($0) }
         let isPale = !night && scene != 2
         let socValue = values.soc.map { values.socIsLastKnown ? "↺\($0)" : String($0) } ?? NiuDashFormatting.missing
         let rangeValue = values.rangeKm.map { String($0) } ?? NiuDashFormatting.missing
-        accent = palette.count > 7 ? palette[7] : niuDashColor("#54d0ef")
-        startColor = palette.count > 8 ? palette[8] : niuDashColor("#237caf")
+        accent = theme.map { niuDashColor($0.accentHex(night: night)) }
+            ?? (palette.count > 7 ? palette[7] : niuDashColor("#54d0ef"))
+        startColor = theme.map { niuDashColor($0.accentHex(night: night)) }
+            ?? (palette.count > 8 ? palette[8] : niuDashColor("#237caf"))
         pale = isPale
         ink = niuDashColor(isPale ? "#071b32" : (night ? "#c5d6e7" : "#f8fcff"))
         dim = niuDashColor(isPale ? "#233c53" : (night ? "#a1b6c9" : "#c6d6e4"))
@@ -1415,7 +1427,7 @@ private final class NiuDashCanvas {
         dialTrack = niuDashColor(isPale ? "#385577" : "#b4dfff")
         dialPlate = niuDashColor(isPale ? (scene == 0 ? "#f5fbff" : "#fff8ef") : "#030711")
         greenBarBack = niuDashColor(isPale ? "#a4bbbe" : "#415261")
-        mask = options.effectiveMask
+        mask = (theme?.showBattery == false) ? options.effectiveMask & ~1 : options.effectiveMask
         speedText = NiuDashFormatting.speedText(snapshot)
         progress = NiuDashFormatting.gaugeProgress(snapshot)
         socText = socValue
@@ -1669,9 +1681,11 @@ private final class NiuDashCanvas {
             ctx.fillEllipse(in: CGRect(x: marker.x - 4.5, y: marker.y - 4.5, width: 9, height: 9))
         }
         // 巨大加粗斜体 GPS 速度
-        drawText(speedText, x: 0, baseline: 20, size: 92, weight: .black, color: speedColor,
+        let speedOffset = theme?.speedOffsetX ?? 0
+        drawText(speedText, x: speedOffset, baseline: 20, size: 92 * (theme?.clampedSpeedScale ?? 1),
+                 weight: .black, color: speedColor,
                  anchor: .middle, italic: true, maxWidth: 176, maxHeight: 94)
-        drawText("km/h", x: 0, baseline: 55, size: 21, weight: .semibold, color: accent,
+        drawText("km/h", x: speedOffset, baseline: 55, size: 21, weight: .semibold, color: accent,
                  anchor: .middle, maxWidth: 120, kern: 1)
         ctx.restoreGState()
     }
@@ -1681,22 +1695,26 @@ private final class NiuDashCanvas {
         let centerY = top - (small ? 6 : 8)
         let iconY = centerY - iconSide / 2
         let weatherRect = CGRect(x: px, y: iconY, width: iconSide, height: iconSide)
-        if let weather {
+        if theme?.showWeather == false {
+            // 主题关闭天气：不绘制天气图标与温度
+        } else if let weather {
             let symbol = niuDashboardWeatherSymbolName(for: weather.condition, night: night)
             let iconColor = pale ? niuDashColor("#35658a") : (night ? niuDashColor("#edc98c") : niuDashColor("#ffae15"))
             drawSymbol(symbol, in: weatherRect, color: iconColor)
         } else {
             drawSymbol("cloud.sun", in: weatherRect, color: dim.withAlphaComponent(0.5))
         }
-        let tempText = NiuDashFormatting.temperatureText(weather?.temperature) ?? NiuDashFormatting.missing
+        let tempText = theme?.showWeather == false ? ""
+            : (NiuDashFormatting.temperatureText(weather?.temperature) ?? NiuDashFormatting.missing)
         let tempSize: CGFloat = small ? 16 : 22
         let tempX = px + iconSide + (small ? 7 : 10)
         let tempDrawn = drawText(tempText, x: tempX, baseline: top, size: tempSize, weight: .bold,
                                  color: ink, maxWidth: small ? 46 : 78, centerY: centerY)
         let end = W - px
-        let parts = clockText.split(separator: " ", maxSplits: 1).map(String.init)
+        let parts = theme?.showClock == false ? [String]()
+            : clockText.split(separator: " ", maxSplits: 1).map(String.init)
         let weekText = parts.first ?? ""
-        let timeText = parts.count > 1 ? parts[1] : clockText
+        let timeText = theme?.showClock == false ? "" : (parts.count > 1 ? parts[1] : clockText)
         let timeSize: CGFloat = small ? 16 : 20
         let weekSize: CGFloat = small ? 10.5 : 12.5
         let timeFont = font(size: timeSize, weight: .bold)
@@ -1737,7 +1755,8 @@ private final class NiuDashCanvas {
             drawText("BMS", x: bmsRight, baseline: top, size: bmsSize, weight: .bold,
                      color: ink, anchor: .end, centerY: centerY)
         }
-        let condition = niuLocalizedWeatherCondition(weather?.condition ?? "")
+        let condition = theme?.showWeather == false ? ""
+            : niuLocalizedWeatherCondition(weather?.condition ?? "")
         if !condition.isEmpty {
             let condX = tempX + tempDrawn.width + (small ? 6 : 8)
             let rightLimit = arrowRight - arrowSide - 8
@@ -1756,9 +1775,9 @@ private final class NiuDashCanvas {
             drawSymbol(iconName(7), in: CGRect(x: side, y: 146, width: 21, height: 21), color: accent)
         }
         let x = side + offset
-        let trip = NiuDashFormatting.tripKm(snapshot.distanceMeters)
+        let trip = theme?.showTrip == false ? "" : NiuDashFormatting.tripKm(snapshot.distanceMeters)
         let elapsedText = NiuDashFormatting.elapsed(snapshot.elapsed)
-        drawText(CWL("本次里程"), x: x, baseline: 108, size: 17, weight: .medium, color: dim)
+        drawText(theme?.showTrip == false ? "" : CWL("本次里程"), x: x, baseline: 108, size: 17, weight: .medium, color: dim)
         let tripDrawn = drawText(trip, x: x + 87, baseline: 109, size: 23, weight: .bold,
                                  color: ink, maxWidth: compact ? 46 : 60)
         drawText("km", x: x + 87 + tripDrawn.width + 4, baseline: 109, size: 17, weight: .medium, color: dim)
@@ -1770,7 +1789,7 @@ private final class NiuDashCanvas {
     private func drawWideHiddenFooter(W: CGFloat, px: CGFloat, compact: Bool) {
         let end = W - px
         let right = W - (compact ? 190 : 215)
-        let trip = NiuDashFormatting.tripKm(snapshot.distanceMeters)
+        let trip = theme?.showTrip == false ? "" : NiuDashFormatting.tripKm(snapshot.distanceMeters)
         let elapsedText = NiuDashFormatting.elapsed(snapshot.elapsed)
         drawSymbol(iconName(6), in: CGRect(x: px, y: 84, width: 21, height: 21), color: accent)
         drawText(CWL("本次里程"), x: px + 30, baseline: 101, size: 18, weight: .medium, color: dim)
@@ -1800,7 +1819,7 @@ private final class NiuDashCanvas {
         let valueSize: CGFloat = small ? 16 : 22
         let unitSize: CGFloat = small ? 12 : 16
         let elapsedText = NiuDashFormatting.elapsed(snapshot.elapsed)
-        let trip = NiuDashFormatting.tripKm(snapshot.distanceMeters)
+        let trip = theme?.showTrip == false ? "" : NiuDashFormatting.tripKm(snapshot.distanceMeters)
         let elapsedMax: CGFloat = small ? 86 : 118
         let elapsedFont = fittedFont(elapsedText, size: valueSize, weight: .semibold, maxWidth: elapsedMax)
         let elapsedWidth = measure(elapsedText, font: elapsedFont).width
@@ -1816,7 +1835,7 @@ private final class NiuDashCanvas {
         drawSymbol(iconName(6), in: CGRect(x: px, y: centerY - iconSide / 2,
                                            width: iconSide, height: iconSide), color: accent)
         let tripLabelX = px + iconSide + (small ? 6 : 9)
-        let tripLabel = drawText(CWL("本次里程"), x: tripLabelX, baseline: y, size: labelSize,
+        let tripLabel = drawText(theme?.showTrip == false ? "" : CWL("本次里程"), x: tripLabelX, baseline: y, size: labelSize,
                                  weight: .medium, color: dim, centerY: centerY)
         let tripValueX = tripLabelX + tripLabel.width + 6
         let kmText = "km"
@@ -8964,6 +8983,27 @@ final class NiuIndependentProjectionViewController: UIViewController, PHPickerVi
         heading.textColor = .secondaryLabel
         heading.adjustsFontForContentSizeCategory = true
         dashboardStack.addArrangedSubview(heading)
+
+        // 自定义主题入口（天赐版）
+        let themeButton = UIButton(type: .system)
+        var themeConfig = UIButton.Configuration.tinted()
+        themeConfig.title = CWL("自定义主题（水豚噜噜等）")
+        themeConfig.image = UIImage(systemName: "paintpalette")
+        themeButton.configuration = themeConfig
+        themeButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            let editor = NiuDashThemeEditorViewController()
+            editor.onApply = { [weak self] in
+                self?.coordinator.producer.refreshDashboardNow()
+            }
+            let nav = UINavigationController(rootViewController: editor)
+            editor.navigationItem.rightBarButtonItem = UIBarButtonItem(
+                systemItem: .done, primaryAction: UIAction { [weak editor] _ in
+                    editor?.dismiss(animated: true)
+                })
+            self.present(nav, animated: true)
+        }, for: .touchUpInside)
+        dashboardStack.addArrangedSubview(themeButton)
 
         // 显示模式
         let modeHeader = UIStackView(arrangedSubviews: [makeDashboardTitleLabel(CWL("显示模式")), makeSpacer(), dashModeStatusLabel])
